@@ -1,4 +1,4 @@
-# Builds the setup UI, code signs it and copies it to the root of the USB drive.
+# Builds the setup UI, code signs it and copies it next to the "Agent PC Setup Files" folder (the USB drive root or the repository root).
 # To sign with a particular certificate: .\build.ps1 -Thumbprint <thumbprint>
 # To also publish it as a GitHub release (the app checks releases for updates): .\build.ps1 -Publish
 param([string]$Thumbprint, [switch]$Publish)
@@ -36,7 +36,8 @@ if ($cert) {
     Write-Warning 'No code-signing certificate found. The app is NOT signed.'
 }
 
-$root = [System.IO.Path]::GetPathRoot($PSScriptRoot)
+# This folder sits in "Agent PC Setup Files"; the exe goes next to that folder (the USB drive root, or the repository root).
+$root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 Copy-Item $built (Join-Path $root 'START HERE - TrxNow Setup.exe') -Force
 Write-Host "Copied to $root"
 

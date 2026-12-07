@@ -682,6 +682,17 @@ mod tests {
     }
 
     #[test]
+    fn version_comparison() {
+        assert!(is_newer("v2.3.0", "2.2.0"));
+        assert!(is_newer("2.10.0", "2.9.9"));
+        assert!(is_newer("v3", "2.9.9"));
+        assert!(!is_newer("2.2.0", "2.2.0"));
+        assert!(!is_newer("2.2", "2.2.0"));
+        assert!(!is_newer("2.1.9", "2.2.0"));
+        assert!(!is_newer("nightly", "2.2.0"));
+    }
+
+    #[test]
     fn pc_names() {
         assert!(check_pc_name("TRX-AGENT-01").is_ok());
         for bad in ["", "ABCDEFGHIJKLMNOP", "my pc", "a'b", "-a", "a-", "12345"] {
