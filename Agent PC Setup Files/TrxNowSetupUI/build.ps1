@@ -1,16 +1,19 @@
 # Builds the setup UI, code signs it and copies it next to the "Agent PC Setup Files" folder (the USB drive root or the repository root).
 # To sign with a particular certificate: .\build.ps1 -Thumbprint <thumbprint>
 # To also publish it as a GitHub release (the app checks releases for updates): .\build.ps1 -Publish
-param([string]$Thumbprint, [switch]$Publish)
+param([string]$Thumbprint, [switch]$Publish, [switch]$NoSign)
 $ErrorActionPreference = 'Stop'
 Remove-Item Env:TRX_TEST_BUILD -ErrorAction SilentlyContinue
 $env:CARGO_TARGET_DIR = Join-Path $env:TEMP 'trxnow-setup-target'
 $cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
+# Signing changes the built file in place (cargo keeps a hard link to it), so never reuse an old build.
+& $cargo clean --release -p trxnow-setup --manifest-path (Join-Path $PSScriptRoot 'Cargo.toml')
 & $cargo build --release --manifest-path (Join-Path $PSScriptRoot 'Cargo.toml')
 if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
 $built = Join-Path $env:CARGO_TARGET_DIR 'release\trxnow-setup.exe'
 
 # A company certificate (issued by someone else, with "Trx" in its name) wins over the self-signed one.
+# -NoSign builds without signing.
 $certs = @(Get-ChildItem Cert:\CurrentUser\My, Cert:\LocalMachine\My -CodeSigningCert |
     Where-Object { $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date) })
 if ($Thumbprint) {
@@ -21,7 +24,7 @@ if ($Thumbprint) {
         Sort-Object @{ Expression = { $_.Subject -eq $_.Issuer } }, @{ Expression = 'NotAfter'; Descending = $true } |
         Select-Object -First 1
 }
-if ($cert) {
+if ($cert -and -not $NoSign) {
     # The timestamp keeps the signature valid after the certificate expires.
     # signtool comes with the Windows SDK that the C++ build tools install.
     $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
@@ -33,7 +36,7 @@ if ($cert) {
     if ($LASTEXITCODE -ne 0) { throw 'Signing failed.' }
     Write-Host "Signed with $($cert.Subject)"
 } else {
-    Write-Warning 'No code-signing certificate found. The app is NOT signed.'
+    Write-Warning 'The app is NOT signed (no code-signing certificate found, or -NoSign was used).'
 }
 
 # This folder sits in "Agent PC Setup Files"; the exe goes next to that folder (the USB drive root, or the repository root).
