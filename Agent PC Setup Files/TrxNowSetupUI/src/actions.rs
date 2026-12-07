@@ -1,0 +1,705 @@
+//! The setup steps, ported from ...RunToSetupNewAgentPCLegacy.bat.
+
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader, Read};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const PAYLOAD_FOLDER: &str = "Agent PC Setup Files";
+const WALLPAPER: &str = "TrxNow Background.jpg";
+const SHORTCUT: &str = "Login - Salesforce.url";
+const RESUME_TASK: &str = "TrxNowSetupResume";
+const BOOKMARKS_PS: &str = include_str!("bookmarks.ps1");
+const WALLPAPER_PS: &str = include_str!("set-wallpaper.ps1");
+const WALLPAPER_TASK_PS: &str = include_str!("wallpaper-task.ps1");
+
+/// `--preview`: log what would happen without changing anything on the PC.
+pub static PREVIEW: AtomicBool = AtomicBool::new(false);
+
+pub fn preview() -> bool {
+    PREVIEW.load(Ordering::Relaxed)
+}
+
+pub type Log<'a> = &'a dyn Fn(&str);
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Step {
+    /// Only listed in the checklist; renaming needs a name, so it runs through `rename_pc`.
+    Rename,
+    Chrome,
+    ClassroomSpy,
+    LocalAccount,
+    Syncro,
+    Salesforce,
+    Wallpaper,
+    TimeZone,
+}
+
+impl Step {
+    pub fn label(self) -> String {
+        match self {
+            Step::Rename => "Rename PC".into(),
+            Step::Chrome => "Chrome + bookmarks".into(),
+            Step::ClassroomSpy => "ClassroomSpy Pro".into(),
+            Step::LocalAccount => "CSS account".into(),
+            Step::Syncro => "Syncro".into(),
+            Step::Salesforce => "Salesforce shortcut".into(),
+            Step::Wallpaper => "Wallpaper/lock".into(),
+            Step::TimeZone => "Time zone (EST)".into(),
+        }
+    }
+}
+
+/// Folder holding the installers: next to the .exe, or in "Agent PC Setup Files" beside it.
+fn payload_dir() -> PathBuf {
+    let here = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_default();
+    let sub = here.join(PAYLOAD_FOLDER);
+    if sub.is_dir() {
+        sub
+    } else {
+        here
+    }
+}
+
+fn payload(name: &str) -> Result<PathBuf, String> {
+    let path = payload_dir().join(name);
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(format!("File not found: {}", path.display()))
+    }
+}
+
+fn run_installer(file: &str, log: Log) -> Result<(), String> {
+    let path = payload(file)?;
+    if preview() {
+        log(&format!("[preview] would run {}", path.display()));
+        return Ok(());
+    }
+    let status = Command::new(&path)
+        .current_dir(payload_dir())
+        .status()
+        .map_err(|e| format!("Could not start {file}: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{file} exited with {status}"))
+    }
+}
+
+/// Runs a hidden console program and copies its output to the log.
+fn run_hidden(program: &str, args: &[&str], vars: &[(&str, &str)], log: Log) -> Result<(), String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in vars {
+        cmd.env(key, value);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("Could not start {program}: {e}"))?;
+    // Drain stderr on its own thread so neither pipe can fill up and stall the child.
+    let stderr = child.stderr.take();
+    let errors = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut s) = stderr {
+            let _ = s.read_to_end(&mut bytes);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
+    if let Some(s) = child.stdout.take() {
+        for line in BufReader::new(s).split(b'\n').map_while(Result::ok) {
+            let text = String::from_utf8_lossy(&line);
+            if !text.trim().is_empty() {
+                log(text.trim_end());
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    for line in errors.join().unwrap_or_default().lines() {
+        if !line.trim().is_empty() {
+            log(line.trim_end());
+        }
+    }
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{program} exited with {status}"))
+    }
+}
+
+/// Values are passed as environment variables, never pasted into the script text.
+fn powershell(script: &str, vars: &[(&str, &str)], what: &str, log: Log) -> Result<(), String> {
+    if preview() {
+        log(&format!("[preview] would {what}"));
+        return Ok(());
+    }
+    let wrapped = format!(
+        "$ProgressPreference = 'SilentlyContinue'; try {{ {script} }} catch {{ Write-Output $_.Exception.Message; exit 1 }}"
+    );
+    run_hidden(
+        "powershell.exe",
+        &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &wrapped],
+        vars,
+        log,
+    )
+    .map_err(|e| format!("Failed to {what} ({e})"))
+}
+
+fn chrome(log: Log) -> Result<(), String> {
+    log("Installing Chrome...");
+    let installed = run_installer("ChromeSetup.exe", log);
+    if installed.is_ok() {
+        log("Chrome installation complete.");
+    }
+    // The batch script adds the bookmarks whatever the installer returned.
+    log("Adding default Chrome bookmarks (merge if present)...");
+    installed.and(bookmarks_for_all_users(log))
+}
+
+/// Every existing profile, plus "Default", which Windows copies for new users.
+fn user_profiles() -> Result<Vec<PathBuf>, String> {
+    let drive = env::var("SystemDrive").map_err(|_| "SystemDrive is not set")?;
+    let users = PathBuf::from(format!("{drive}\\Users"));
+    let entries = fs::read_dir(&users).map_err(|e| format!("Cannot list {}: {e}", users.display()))?;
+    Ok(entries
+        .flatten()
+        // "All Users" and "Default User" are links to other folders.
+        .filter(|e| e.file_type().map(|t| t.is_dir() && !t.is_symlink()).unwrap_or(false))
+        .filter(|e| !e.file_name().eq_ignore_ascii_case("Public"))
+        .map(|e| e.path())
+        .filter(|p| p.join("AppData").join("Local").is_dir())
+        .collect())
+}
+
+fn bookmarks_for_all_users(log: Log) -> Result<(), String> {
+    let mut failed = Vec::new();
+    for profile in user_profiles()? {
+        let name = profile.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let file = profile.join(r"AppData\Local\Google\Chrome\User Data\Default\Bookmarks");
+        let file = file.to_string_lossy();
+        let what = format!("add bookmarks for {name}");
+        match powershell(BOOKMARKS_PS, &[("TRX_BOOKMARKS", &file)], &what, log) {
+            Ok(()) => log(&format!("Bookmarks checked for profile: {name}")),
+            Err(e) => {
+                log(&e);
+                failed.push(name);
+            }
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("Bookmarks failed for: {}", failed.join(", ")))
+    }
+}
+
+fn classroom_spy(log: Log) -> Result<(), String> {
+    log("Installing ClassroomSpy Pro...");
+    run_installer("classroomspypro 4.8.3.exe", log)?;
+    log("ClassroomSpy Pro installation complete.");
+    Ok(())
+}
+
+fn local_account(log: Log) -> Result<(), String> {
+    log("Creating local account (CSS)...");
+    if preview() {
+        log("[preview] would create local account CSS");
+        return Ok(());
+    }
+    if run_hidden("net.exe", &["user", "CSS"], &[], &|_| {}).is_ok() {
+        log("Local account CSS already exists. Left unchanged.");
+        return Ok(());
+    }
+    run_hidden("net.exe", &["user", "CSS", "ADS", "/add"], &[], log)
+        .map_err(|e| format!("Local account CSS was not created ({e})"))?;
+    log("Local account CSS created with password ADS.");
+    Ok(())
+}
+
+fn syncro(log: Log) -> Result<(), String> {
+    log("INSTALLING SYNCRO...");
+    run_installer(".SyncroSetup.exe", log)?;
+    log("Syncro installation complete.");
+    Ok(())
+}
+
+fn salesforce(log: Log) -> Result<(), String> {
+    log("Copying Login Salesforce shortcut to the Desktop of all users...");
+    let source = payload(SHORTCUT)?;
+    let public = env::var_os("PUBLIC").ok_or("PUBLIC is not set")?;
+    let target = PathBuf::from(public).join("Desktop").join(SHORTCUT);
+    if preview() {
+        log(&format!("[preview] would copy to {}", target.display()));
+        return Ok(());
+    }
+    fs::copy(&source, &target).map_err(|e| format!("Copy failed: {e}"))?;
+    log("Shortcut added to the Public Desktop.");
+    Ok(())
+}
+
+fn wallpaper(log: Log) -> Result<(), String> {
+    log("Setting wallpaper and lock screen...");
+    let source = payload(WALLPAPER)?;
+    // Copy to the PC first so the lock screen still works after the USB is removed.
+    let folder = PathBuf::from(env::var_os("ProgramData").ok_or("ProgramData is not set")?).join("TrxNow");
+    let local = folder.join(WALLPAPER);
+    if !preview() {
+        fs::create_dir_all(&folder)
+            .and_then(|_| fs::copy(&source, &local))
+            .map_err(|e| format!("Could not copy the background to the PC: {e}"))?;
+    }
+    let image = local.to_string_lossy().into_owned();
+    let vars = [("TRX_IMAGE", image.as_str())];
+    let desktop = powershell(
+        "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class Wallpaper { [DllImport(\"user32.dll\", CharSet=CharSet.Auto)] public static extern int SystemParametersInfo(int uAction, int uParam, string lpvParam, int fuWinIni); }'; if ([Wallpaper]::SystemParametersInfo(0x0014, 0, $env:TRX_IMAGE, 3) -eq 0) { throw 'Windows rejected the wallpaper change' }; Write-Output 'Wallpaper set successfully'",
+        &vars,
+        "set the wallpaper",
+        log,
+    );
+    log("Attempting lock screen (requires admin)...");
+    let lock = powershell(
+        "$ErrorActionPreference = 'Stop'; $regPath = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\PersonalizationCSP'; if (!(Test-Path $regPath)) { New-Item -Path $regPath -Force | Out-Null }; New-ItemProperty -Path $regPath -Name LockScreenImagePath -Value $env:TRX_IMAGE -PropertyType String -Force | Out-Null; New-ItemProperty -Path $regPath -Name LockScreenImageUrl -Value $env:TRX_IMAGE -PropertyType String -Force | Out-Null; New-ItemProperty -Path $regPath -Name LockScreenImageStatus -Value 1 -PropertyType DWord -Force | Out-Null; Write-Output 'Lock screen set successfully'",
+        &vars,
+        "set the lock screen",
+        log,
+    );
+    log("Setting the wallpaper for other users at their next sign-in...");
+    let others = wallpaper_for_other_users(&folder, &image, log);
+    desktop.and(lock).and(others)?;
+    log("Wallpaper and lock screen configuration complete.");
+    Ok(())
+}
+
+/// Each user gets the wallpaper once, at sign-in, and can still change it afterwards.
+fn wallpaper_for_other_users(folder: &Path, image: &str, log: Log) -> Result<(), String> {
+    let script = folder.join("set-wallpaper.ps1");
+    if !preview() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let body = WALLPAPER_PS
+            .replace("__IMAGE__", &image.replace('\'', "''"))
+            .replace("__STAMP__", &stamp.to_string());
+        // Replace rather than overwrite, so the new file belongs to the administrator.
+        let _ = fs::remove_file(&script);
+        fs::write(&script, body).map_err(|e| format!("Could not write {}: {e}", script.display()))?;
+    }
+    let path = script.to_string_lossy();
+    powershell(
+        WALLPAPER_TASK_PS,
+        &[("TRX_SCRIPT_PATH", &path)],
+        "create the sign-in wallpaper task",
+        log,
+    )
+}
+
+fn time_zone(log: Log) -> Result<(), String> {
+    log("Setting time zone to Eastern Standard Time...");
+    powershell(
+        "Set-TimeZone -Id 'Eastern Standard Time' -ErrorAction Stop",
+        &[],
+        "set the time zone",
+        log,
+    )?;
+    log("Time zone set to EST.");
+    Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    Done,
+    Skipped,
+    Failed,
+}
+
+/// Reads one registry key in both the 64-bit and 32-bit views.
+fn registry_has(key: &str) -> bool {
+    ["/reg:64", "/reg:32"]
+        .iter()
+        .any(|view| run_hidden("reg.exe", &["query", key, view], &[], &|_| {}).is_ok())
+}
+
+/// The name of the step's software if it is already on this PC.
+fn already_installed(step: Step) -> Option<&'static str> {
+    const UNINSTALL: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+    const SERVICES: &str = r"HKLM\SYSTEM\CurrentControlSet\Services";
+    let uninstall = |name: &str| registry_has(&format!("{UNINSTALL}\\{name}"));
+    let service = |name: &str| registry_has(&format!("{SERVICES}\\{name}"));
+    let (found, name) = match step {
+        Step::Chrome => (
+            // Machine-wide copies only; one user's private copy does not count.
+            ["ProgramFiles", "ProgramFiles(x86)"].iter().any(|var| {
+                env::var_os(var)
+                    .is_some_and(|dir| PathBuf::from(dir).join(r"Google\Chrome\Application\chrome.exe").is_file())
+            }),
+            "Chrome",
+        ),
+        Step::ClassroomSpy => (uninstall("Classroom Spy Pro"), "ClassroomSpy Pro"),
+        Step::Syncro => (service("Syncro"), "Syncro"),
+        _ => (false, ""),
+    };
+    found.then_some(name)
+}
+
+/// Runs one step. With `skip_installed`, software already on the PC is not reinstalled.
+pub fn run_step(step: Step, skip_installed: bool, log: Log) -> Outcome {
+    log("====================================");
+    let present = if skip_installed { already_installed(step) } else { None };
+    let result = match (step, present) {
+        (Step::Chrome, Some(name)) => {
+            log(&format!("{name} is already installed. Skipping the installer."));
+            log("Adding default Chrome bookmarks (merge if present)...");
+            bookmarks_for_all_users(log).map(|_| Outcome::Skipped)
+        }
+        (_, Some(name)) => {
+            log(&format!("{name} is already installed. Skipping."));
+            Ok(Outcome::Skipped)
+        }
+        (_, None) => match step {
+            Step::Rename => Err("Use the Rename PC option to rename the PC.".into()),
+            Step::Chrome => chrome(log),
+            Step::ClassroomSpy => classroom_spy(log),
+            Step::LocalAccount => local_account(log),
+            Step::Syncro => syncro(log),
+            Step::Salesforce => salesforce(log),
+            Step::Wallpaper => wallpaper(log),
+            Step::TimeZone => time_zone(log),
+        }
+        .map(|_| Outcome::Done),
+    };
+    result.unwrap_or_else(|e| {
+        log(&format!("ERROR: {e}"));
+        Outcome::Failed
+    })
+}
+
+/// The file a step needs from the USB drive, if any.
+fn step_file(step: Step) -> Option<&'static str> {
+    match step {
+        Step::Chrome => Some("ChromeSetup.exe"),
+        Step::ClassroomSpy => Some("classroomspypro 4.8.3.exe"),
+        Step::Syncro => Some(".SyncroSetup.exe"),
+        Step::Salesforce => Some(SHORTCUT),
+        Step::Wallpaper => Some(WALLPAPER),
+        _ => None,
+    }
+}
+
+const ADMIN_CHECK: &str = "if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 1 }";
+
+/// Problems that would make the steps fail, found before anything runs. Empty if all is well.
+pub fn preflight(steps: &[Step]) -> Vec<String> {
+    let mut problems = Vec::new();
+    if !preview() && powershell(ADMIN_CHECK, &[], "check administrator rights", &|_| {}).is_err() {
+        problems.push("Not running as administrator. Installs, the rename and the lock screen will fail.".to_string());
+    }
+    for &step in steps {
+        let Some(file) = step_file(step) else { continue };
+        // Software that is already installed will be skipped, so its installer is not needed.
+        if already_installed(step).is_some() {
+            continue;
+        }
+        if let Err(e) = payload(file) {
+            problems.push(format!("{}: {e}", step.label()));
+        }
+    }
+    problems
+}
+
+// ---- Updates from GitHub releases ----------------------------------------
+
+/// The releases of this repository hold the newest program (a signed .exe).
+const REPO: &str = "TrxNow/TrxNowAgentSetupScript";
+/// Optional file next to the program holding a GitHub token, needed only while the repository is private.
+const TOKEN_FILE: &str = "update-token.txt";
+
+#[derive(Clone)]
+pub struct Release {
+    pub version: String,
+    pub url: String,
+}
+
+pub enum UpdateCheck {
+    Latest,
+    Available(Release),
+    Failed(String),
+}
+
+fn token() -> String {
+    let here = env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)).unwrap_or_default();
+    [here, payload_dir()]
+        .iter()
+        .find_map(|dir| fs::read_to_string(dir.join(TOKEN_FILE)).ok())
+        .map(|t| t.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Runs PowerShell hidden and returns what it printed.
+fn capture_powershell(script: &str, vars: &[(&str, &str)]) -> Result<String, String> {
+    let wrapped = format!(
+        "$ProgressPreference = 'SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; try {{ {script} }} catch {{ Write-Output $_.Exception.Message; exit 1 }}"
+    );
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &wrapped])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null());
+    for (key, value) in vars {
+        cmd.env(key, value);
+    }
+    let out = cmd.output().map_err(|e| format!("Could not start PowerShell: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.success() {
+        Ok(text)
+    } else {
+        Err(text)
+    }
+}
+
+/// "v2.10.1" -> [2, 10, 1]
+fn parse_version(text: &str) -> Option<Vec<u32>> {
+    text.trim().trim_start_matches(['v', 'V']).split('.').map(|part| part.parse().ok()).collect()
+}
+
+fn is_newer(candidate: &str, current: &str) -> bool {
+    match (parse_version(candidate), parse_version(current)) {
+        (Some(mut a), Some(mut b)) => {
+            let len = a.len().max(b.len());
+            a.resize(len, 0);
+            b.resize(len, 0);
+            a > b
+        }
+        _ => false,
+    }
+}
+
+const CHECK_SCRIPT: &str = r#"$h = @{ 'User-Agent' = 'TrxNowSetup'; 'Accept' = 'application/vnd.github+json' }
+if ($env:TRX_TOKEN) { $h['Authorization'] = "Bearer $env:TRX_TOKEN" }
+try { $r = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:TRX_REPO/releases/latest" -Headers $h -TimeoutSec 10 }
+catch { $code = 0; if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }; Write-Output "ERR|$code"; exit 0 }
+$a = $r.assets | Where-Object { $_.name -like '*.exe' } | Select-Object -First 1
+Write-Output ("OK|" + $r.tag_name + "|" + $a.url)"#;
+
+/// Asks GitHub for the newest release and compares it with this version.
+pub fn check_update() -> UpdateCheck {
+    let token = token();
+    let out = match capture_powershell(CHECK_SCRIPT, &[("TRX_REPO", REPO), ("TRX_TOKEN", &token)]) {
+        Ok(out) => out,
+        Err(e) => return UpdateCheck::Failed(format!("Update check failed: {e}")),
+    };
+    let line = out.lines().last().unwrap_or_default().trim();
+    let parts: Vec<&str> = line.split('|').collect();
+    match parts.as_slice() {
+        ["OK", tag, url] if !url.is_empty() => {
+            if is_newer(tag, crate::VERSION) {
+                UpdateCheck::Available(Release { version: tag.trim_start_matches(['v', 'V']).to_string(), url: url.to_string() })
+            } else {
+                UpdateCheck::Latest
+            }
+        }
+        ["OK", ..] => UpdateCheck::Failed("The latest release has no .exe file attached.".into()),
+        ["ERR", "404"] => UpdateCheck::Failed(
+            "No release found. The repository has no releases yet, or it is private (put a token in update-token.txt next to the program).".into(),
+        ),
+        ["ERR", "401"] | ["ERR", "403"] => UpdateCheck::Failed("GitHub refused access. Check the token in update-token.txt.".into()),
+        ["ERR", "0"] => UpdateCheck::Failed("Could not reach GitHub. Check the internet connection.".into()),
+        _ => UpdateCheck::Failed(format!("Unexpected answer from GitHub: {line}")),
+    }
+}
+
+/// Downloads the file, then checks it is a program signed by the same certificate as this one.
+const DOWNLOAD_SCRIPT: &str = r#"$h = @{ 'User-Agent' = 'TrxNowSetup'; 'Accept' = 'application/octet-stream' }
+if ($env:TRX_TOKEN) { $h['Authorization'] = "Bearer $env:TRX_TOKEN" }
+Invoke-WebRequest -Uri $env:TRX_URL -Headers $h -OutFile $env:TRX_OUT -UseBasicParsing -TimeoutSec 300
+$f = [IO.File]::OpenRead($env:TRX_OUT); $m = New-Object byte[] 2; $null = $f.Read($m, 0, 2); $f.Close()
+if ($m[0] -ne 77 -or $m[1] -ne 90 -or (Get-Item $env:TRX_OUT).Length -lt 100000) { throw 'The download is not a valid program.' }
+$current = (Get-AuthenticodeSignature -FilePath $env:TRX_CURRENT).SignerCertificate
+if ($current) {
+    $new = Get-AuthenticodeSignature -FilePath $env:TRX_OUT
+    if ($new.Status -eq 'HashMismatch' -or -not $new.SignerCertificate -or $new.SignerCertificate.Thumbprint -ne $current.Thumbprint) {
+        Remove-Item $env:TRX_OUT -Force
+        throw 'The update is not signed with the same certificate as this program, so it was not installed.'
+    }
+}
+Write-Output 'Download verified.'"#;
+
+fn old_copy(exe: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.old", exe.display()))
+}
+
+/// Removes the previous program left behind by the last update.
+pub fn cleanup_old_update() {
+    if let Ok(exe) = env::current_exe() {
+        let _ = fs::remove_file(old_copy(&exe));
+    }
+}
+
+/// Replaces this program with the release and starts the new one. Ok(false) in preview.
+pub fn install_update(release: &Release, log: Log) -> Result<bool, String> {
+    log("====================================");
+    if preview() {
+        log(&format!("[preview] would download version {} and restart into it", release.version));
+        return Ok(false);
+    }
+    log(&format!("Downloading version {}...", release.version));
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let download = env::temp_dir().join("trxnow-setup-update.exe");
+    let (out, current, token) = (download.to_string_lossy().into_owned(), exe.to_string_lossy().into_owned(), token());
+    powershell(
+        DOWNLOAD_SCRIPT,
+        &[("TRX_URL", &release.url), ("TRX_TOKEN", &token), ("TRX_OUT", &out), ("TRX_CURRENT", &current)],
+        "download the update",
+        log,
+    )?;
+    // A running program can be renamed, so the old one stays until the next start.
+    let old = old_copy(&exe);
+    let _ = fs::remove_file(&old);
+    fs::rename(&exe, &old).map_err(|e| format!("Could not move the current program aside: {e}"))?;
+    if let Err(e) = fs::copy(&download, &exe) {
+        let _ = fs::remove_file(&exe);
+        let _ = fs::rename(&old, &exe);
+        return Err(format!("Could not write the new program: {e}"));
+    }
+    let _ = fs::remove_file(&download);
+    Command::new(&exe)
+        .args(env::args().skip(1))
+        .spawn()
+        .map_err(|e| format!("Updated, but could not restart the program: {e}"))?;
+    log("Update installed. Restarting...");
+    Ok(true)
+}
+
+/// Windows computer-name rules.
+pub fn check_pc_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        Err("Enter a name.")
+    } else if name.len() > 15 {
+        Err("The name can be at most 15 characters.")
+    } else if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        Err("Use only letters, numbers and hyphens.")
+    } else if name.starts_with('-') || name.ends_with('-') {
+        Err("The name cannot start or end with a hyphen.")
+    } else if name.chars().all(|c| c.is_ascii_digit()) {
+        Err("The name cannot be only numbers.")
+    } else {
+        Ok(())
+    }
+}
+
+pub fn rename_pc(name: &str, log: Log) -> bool {
+    log("====================================");
+    log(&format!("Renaming PC to {name}..."));
+    let result = powershell(
+        "Rename-Computer -NewName $env:TRX_NAME -Force -ErrorAction Stop",
+        &[("TRX_NAME", name)],
+        "rename the PC",
+        log,
+    );
+    match result {
+        Ok(()) => {
+            log("PC has been renamed. A restart will be required for the change to take effect.");
+            true
+        }
+        Err(e) => {
+            log(&format!("ERROR: {e}"));
+            false
+        }
+    }
+}
+
+/// One-time logon task that reopens this program to finish the full install.
+/// It deletes itself first, and looks on every drive in case the USB letter changes.
+const RESUME_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
+$exe = $env:TRX_EXE.Replace("'", "''")
+$run = "Unregister-ScheduledTask -TaskName '$env:TRX_TASK' -Confirm:`$false; `$exe = '$exe'; `$rel = `$exe.Substring(3); for (`$i = 0; `$i -lt 30; `$i++) { foreach (`$p in @(`$exe) + @(Get-PSDrive -PSProvider FileSystem | ForEach-Object { `$_.Root + `$rel })) { if (Test-Path -LiteralPath `$p) { Start-Process -FilePath `$p -ArgumentList '$env:TRX_ARGS'; exit } }; Start-Sleep -Seconds 2 }"
+$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command `"$run`""
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName $env:TRX_TASK -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+Write-Output 'The full installation will resume after you sign back in.'"#;
+
+/// `ticks` is the menu's tick-box mask, so the resumed install runs the same items.
+pub fn schedule_resume(ticks: u32, log: Log) -> bool {
+    let args = format!("--resume-full --ticks={ticks}");
+    let exe = match env::current_exe() {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(e) => {
+            log(&format!("ERROR: {e}"));
+            return false;
+        }
+    };
+    let result = powershell(
+        RESUME_SCRIPT,
+        &[("TRX_EXE", &exe), ("TRX_TASK", RESUME_TASK), ("TRX_ARGS", &args)],
+        "schedule the install to resume after restart",
+        log,
+    );
+    match result {
+        Ok(()) => true,
+        Err(e) => {
+            log(&format!("ERROR: {e}"));
+            false
+        }
+    }
+}
+
+pub fn restart_pc(log: Log) -> bool {
+    if preview() {
+        log("[preview] would restart the PC now");
+        return true;
+    }
+    log("The PC has been renamed. Forcing a restart in 5 seconds...");
+    // /f closes any open programs without waiting for them.
+    match run_hidden("shutdown.exe", &["/r", "/f", "/t", "5"], &[], log) {
+        Ok(()) => true,
+        Err(e) => {
+            log(&format!("ERROR: restart failed ({e})"));
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Read-only: prints what the skip check finds on the build PC.
+    #[test]
+    fn detection() {
+        for step in [Step::Chrome, Step::ClassroomSpy, Step::Syncro] {
+            println!("{}: {:?}", step.label(), already_installed(step));
+        }
+        assert!(!registry_has(r"HKLM\SOFTWARE\TrxNowNoSuchKey"));
+    }
+
+    #[test]
+    fn pc_names() {
+        assert!(check_pc_name("TRX-AGENT-01").is_ok());
+        for bad in ["", "ABCDEFGHIJKLMNOP", "my pc", "a'b", "-a", "a-", "12345"] {
+            assert!(check_pc_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// Parses (never runs) the embedded PowerShell.
+    #[test]
+    fn embedded_powershell_parses() {
+        for script in [BOOKMARKS_PS, WALLPAPER_PS, WALLPAPER_TASK_PS, RESUME_SCRIPT] {
+            let ok = Command::new("powershell.exe")
+                .args(["-NoProfile", "-Command", "$e=$null; $t=$null; $null=[System.Management.Automation.Language.Parser]::ParseInput($env:TRX_SCRIPT,[ref]$t,[ref]$e); exit $e.Count"])
+                .env("TRX_SCRIPT", script)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{script}");
+        }
+    }
+}
