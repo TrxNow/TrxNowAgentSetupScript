@@ -6,10 +6,17 @@ $ErrorActionPreference = 'Stop'
 Remove-Item Env:TRX_TEST_BUILD -ErrorAction SilentlyContinue
 $env:CARGO_TARGET_DIR = Join-Path $env:TEMP 'trxnow-setup-target'
 $cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
-# Signing changes the built file in place (cargo keeps a hard link to it), so never reuse an old build.
-& $cargo clean --release -p trxnow-setup --manifest-path (Join-Path $PSScriptRoot 'Cargo.toml')
-& $cargo build --release --manifest-path (Join-Path $PSScriptRoot 'Cargo.toml')
-if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
+# Cargo reads .cargo\config.toml (the static C runtime) from the current folder, not from the
+# manifest's folder, so build from here wherever the script was started.
+Push-Location $PSScriptRoot
+try {
+    # Signing changes the built file in place (cargo keeps a hard link to it), so never reuse an old build.
+    & $cargo clean --release -p trxnow-setup
+    & $cargo build --release
+    if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
+} finally {
+    Pop-Location
+}
 $built = Join-Path $env:CARGO_TARGET_DIR 'release\trxnow-setup.exe'
 
 # A company certificate (issued by someone else, with "Trx" in its name) wins over the self-signed one.
