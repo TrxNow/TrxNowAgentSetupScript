@@ -13,7 +13,7 @@ use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, SetProcessDpiAwarenessConte
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::actions::{self, Outcome, Step};
+use crate::actions::{self, Outcome, Step, Wallpaper};
 
 const WIDTH: i32 = 1040;
 const HEIGHT: i32 = 640;
@@ -47,12 +47,15 @@ const WM_APP_RESTART: u32 = WM_APP + 5;
 const WM_APP_STEP: u32 = WM_APP + 6;
 const WM_APP_UPDATE_CHECKED: u32 = WM_APP + 7;
 const WM_APP_UPDATED: u32 = WM_APP + 8;
+const WM_APP_CHECKED: u32 = WM_APP + 9;
 
 const ID_FIRST: usize = 101; // menu item N has id ID_FIRST + N - 1
 const ID_EDIT: usize = 200;
 const ID_RETRY: usize = 130;
 const ID_UPDATE: usize = 131;
 const ID_TOGGLE: usize = 140; // "Tick All" / "Untick All"
+const ID_WALLPAPER: usize = 141; // which wallpaper: Auto / TrxNow / DAA
+const ID_CHECK: usize = 142; // "Final Check"
 const ID_TICK: usize = 401; // tick box of menu item N has id ID_TICK + N - 1
 const READY: &str = "Ready. Choose an option (1-10).";
 const EM_SETSEL: u32 = 0x00B1;
@@ -78,7 +81,7 @@ const MENU: [(&str, Kind); 10] = [
     ("5.  Copy Salesforce Shortcut Only", Kind::Run(Step::Salesforce)),
     ("6.  Install Syncro Only", Kind::Run(Step::Syncro)),
     ("7.  Create Local Account (CSS)", Kind::Run(Step::LocalAccount)),
-    ("8.  Set Wallpaper/Lock Screen Only", Kind::Run(Step::Wallpaper)),
+    ("8.  Set Wallpaper/Lock Screen", Kind::Run(Step::Wallpaper)),
     ("9.  Set Time Zone to EST Only", Kind::Run(Step::TimeZone)),
     ("10. Exit", Kind::Exit),
 ];
@@ -116,6 +119,8 @@ enum UpdateState {
 }
 
 static UPDATE: Mutex<UpdateState> = Mutex::new(UpdateState::Checking);
+/// The latest final check, written by the worker thread and shown by the window.
+static REPORT: Mutex<String> = Mutex::new(String::new());
 
 fn set_update(state: UpdateState) {
     *UPDATE.lock().unwrap_or_else(|e| e.into_inner()) = state;
@@ -359,7 +364,7 @@ unsafe fn register(class: &str, proc: WNDPROC, background: HBRUSH) {
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: GetModuleHandleW(null()),
-        hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+        hIcon: LoadIconW(GetModuleHandleW(null()), 1 as *const u16), // the icon build.rs embeds
         hCursor: LoadCursorW(null_mut(), IDC_ARROW),
         hbrBackground: background,
         lpszMenuName: null(),
@@ -422,11 +427,19 @@ unsafe fn create_controls(hwnd: HWND) {
         let y = LIST_TOP + i as i32 * ROW;
         if has_tick(*kind) {
             child(hwnd, "BUTTON", "", WS_TABSTOP | BS_OWNERDRAW as u32, 20, y, 26, ROW - 3, ID_TICK + i);
-            child(hwnd, "BUTTON", label, WS_TABSTOP | BS_OWNERDRAW as u32, 48, y, 372, ROW - 3, ID_FIRST + i);
+            // The wallpaper item shares its row with the choice of wallpaper.
+            let wallpaper = *kind == Kind::Run(Step::Wallpaper);
+            let width = if wallpaper { 276 } else { 372 };
+            child(hwnd, "BUTTON", label, WS_TABSTOP | BS_OWNERDRAW as u32, 48, y, width, ROW - 3, ID_FIRST + i);
+            if wallpaper {
+                let choice = Wallpaper::current().label();
+                child(hwnd, "BUTTON", choice, WS_TABSTOP | BS_OWNERDRAW as u32, 326, y, 94, ROW - 3, ID_WALLPAPER);
+            }
         } else {
             child(hwnd, "BUTTON", label, WS_TABSTOP | BS_OWNERDRAW as u32, 20, y, 400, ROW - 3, ID_FIRST + i);
         }
     }
+    child(hwnd, "BUTTON", "Final Check", WS_TABSTOP | BS_OWNERDRAW as u32, 190, MENU_TOP + 4, 122, 24, ID_CHECK);
     child(hwnd, "BUTTON", toggle_label(), WS_TABSTOP | BS_OWNERDRAW as u32, 318, MENU_TOP + 4, 102, 24, ID_TOGGLE);
     let status = child(hwnd, "STATIC", READY, 0, 440, MENU_TOP + 8, 580, 20, 0);
     let retry_top = LIST_TOP + 5 * LIST_ROW + 4;
@@ -765,7 +778,9 @@ unsafe fn set_busy(hwnd: HWND, busy: bool) {
             EnableWindow(GetDlgItem(hwnd, (ID_TICK + i) as i32), (!busy) as i32);
         }
     }
-    EnableWindow(GetDlgItem(hwnd, ID_TOGGLE as i32), (!busy) as i32);
+    for id in [ID_TOGGLE, ID_WALLPAPER, ID_CHECK] {
+        EnableWindow(GetDlgItem(hwnd, id as i32), (!busy) as i32);
+    }
     let can_retry = !busy && !failed_steps().is_empty();
     EnableWindow(GetDlgItem(hwnd, ID_RETRY as i32), can_retry as i32);
     refresh_checklist(hwnd);
@@ -798,6 +813,18 @@ unsafe fn spawn(hwnd: HWND, job: impl FnOnce(actions::Log) -> (u32, usize, isize
     });
 }
 
+/// Looks at the PC (changing nothing), logs what it found and keeps it for the window to show.
+fn run_final_check(log: actions::Log) {
+    log("====================================");
+    let report = actions::final_report(&actions::final_check());
+    report.lines().for_each(log);
+    *REPORT.lock().unwrap_or_else(|e| e.into_inner()) = report;
+}
+
+fn report() -> String {
+    REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Runs steps in order; a failure does not stop the rest. `full` marks a full installation.
 unsafe fn start_steps(hwnd: HWND, steps: Vec<Step>, full: bool) {
     let rows: Vec<(usize, Step)> = steps.into_iter().map(|s| (list_step(s, State::Pending), s)).collect();
@@ -826,6 +853,7 @@ unsafe fn start_steps(hwnd: HWND, steps: Vec<Step>, full: bool) {
             } else {
                 log(&format!("Agent PC Installation finished with {failed} failed step(s)."));
             }
+            run_final_check(log);
         }
         (WM_APP_DONE, full as usize, failed)
     });
@@ -976,6 +1004,21 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 if !BUSY.load(Ordering::Relaxed) {
                     toggle_all(hwnd);
                 }
+            } else if id == ID_WALLPAPER {
+                if !BUSY.load(Ordering::Relaxed) {
+                    let choice = Wallpaper::current().next();
+                    choice.select();
+                    let button = GetDlgItem(hwnd, ID_WALLPAPER as i32);
+                    SetWindowTextW(button, wide(choice.label()).as_ptr());
+                    InvalidateRect(button, null(), 1);
+                }
+            } else if id == ID_CHECK {
+                if !BUSY.load(Ordering::Relaxed) {
+                    spawn(hwnd, |log| {
+                        run_final_check(log);
+                        (WM_APP_CHECKED, 0, 0)
+                    });
+                }
             } else if id == ID_RETRY && !BUSY.load(Ordering::Relaxed) {
                 start_steps(hwnd, failed_steps(), false);
             }
@@ -999,6 +1042,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 }
             }
             refresh_update(hwnd);
+            0
+        }
+        WM_APP_CHECKED => {
+            set_busy(hwnd, false);
+            ask(hwnd, &report(), MB_OK | MB_ICONINFORMATION);
             0
         }
         WM_APP_UPDATED => {
@@ -1041,7 +1089,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                 } else {
                     format!("Installation finished with {failed} failed step(s). Use Retry Failed Steps on the menu.")
                 };
-                if ask(hwnd, &format!("{head}\n\nReturn to menu? (No closes the program.)"), MB_YESNO | MB_ICONINFORMATION) == IDNO {
+                let message = format!("{head}\n\n{}\n\nReturn to menu? (No closes the program.)", report());
+                if ask(hwnd, &message, MB_YESNO | MB_ICONINFORMATION) == IDNO {
                     DestroyWindow(hwnd);
                 }
             } else if failed != 0 {

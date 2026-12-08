@@ -1,11 +1,13 @@
 //! =============================================================
 //!    TrxNow Agent PC Setup
 //! =============================================================
-//!    Version 2.3.0
+//!    Version 2.4.0
 //!    Last Updated: 12/8/2026
 //!    Developer: Gavin Norwood
 //!    Email: gavin.norwood@trx-now.com
 //! =============================================================
+//!    2.4.0  The wallpaper can be chosen by hand. Final Check shows
+//!           whether the PC is ready to hand over. The app has an icon.
 //!    2.3.0  The wallpaper depends on location: TrxNow in the US,
 //!           DAA in Canada.
 //!    2.2.0  Every menu item has a tick box, in the order the full
@@ -46,5 +48,8 @@ fn main() {
         .find_map(|a| a.strip_prefix("--ticks="))
         .and_then(|n| n.parse().ok())
         .unwrap_or(u32::MAX);
+    if let Some(label) = args.iter().find_map(|a| a.strip_prefix("--wallpaper=")) {
+        actions::Wallpaper::from_label(label).select();
+    }
     ui::run(has("--resume-full").then_some(ticks));
 }

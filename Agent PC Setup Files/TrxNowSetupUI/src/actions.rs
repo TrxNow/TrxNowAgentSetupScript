@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -29,6 +29,54 @@ pub fn preview() -> bool {
 }
 
 pub type Log<'a> = &'a dyn Fn(&str);
+
+/// Which wallpaper to set: chosen by location, or forced by the technician.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Wallpaper {
+    Auto,
+    TrxNow,
+    Daa,
+}
+
+static WALLPAPER_CHOICE: AtomicU8 = AtomicU8::new(0);
+
+impl Wallpaper {
+    pub fn current() -> Self {
+        match WALLPAPER_CHOICE.load(Ordering::Relaxed) {
+            1 => Wallpaper::TrxNow,
+            2 => Wallpaper::Daa,
+            _ => Wallpaper::Auto,
+        }
+    }
+
+    pub fn select(self) {
+        WALLPAPER_CHOICE.store(self as u8, Ordering::Relaxed);
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Wallpaper::Auto => Wallpaper::TrxNow,
+            Wallpaper::TrxNow => Wallpaper::Daa,
+            Wallpaper::Daa => Wallpaper::Auto,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Wallpaper::Auto => "Auto",
+            Wallpaper::TrxNow => "TrxNow",
+            Wallpaper::Daa => "DAA",
+        }
+    }
+
+    /// Reads a label back, for the install that resumes after a restart.
+    pub fn from_label(text: &str) -> Self {
+        [Wallpaper::TrxNow, Wallpaper::Daa]
+            .into_iter()
+            .find(|w| w.label() == text)
+            .unwrap_or(Wallpaper::Auto)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Step {
@@ -294,7 +342,14 @@ fn locate(log: Log) -> Country {
 
 fn wallpaper(log: Log) -> Result<(), String> {
     log("Setting wallpaper and lock screen...");
-    let (name, source) = match locate(log) {
+    let country = match Wallpaper::current() {
+        Wallpaper::Auto => locate(log),
+        choice => {
+            log(&format!("Wallpaper chosen by hand: {}.", choice.label()));
+            if choice == Wallpaper::Daa { Country::Ca } else { Country::Us }
+        }
+    };
+    let (name, source) = match country {
         Country::Us => (WALLPAPER, Some(payload(WALLPAPER)?)),
         Country::Ca => (WALLPAPER_CA, None),
     };
@@ -464,6 +519,104 @@ pub fn preflight(steps: &[Step]) -> Vec<String> {
         }
     }
     problems
+}
+
+// ---- Final check -----------------------------------------------------------
+
+/// One line of the final check: what was looked at, whether it is ready, and what was found.
+pub struct Check {
+    pub what: &'static str,
+    pub ok: bool,
+    pub found: String,
+}
+
+/// Runs a console program and returns what it printed, or None if it failed.
+fn output_of(program: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(program)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The text of a REG_SZ value, from what `reg query` prints.
+fn reg_value(output: &str, name: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix(name)?;
+        Some(rest.trim().strip_prefix("REG_SZ")?.trim().to_string())
+    })
+}
+
+fn registry_text(key: &str, name: &str) -> Option<String> {
+    reg_value(&output_of("reg.exe", &["query", key, "/v", name, "/reg:64"])?, name)
+}
+
+fn pc_name_check(active: Option<String>, pending: Option<String>) -> Check {
+    let (ok, found) = match (active, pending) {
+        (Some(active), Some(pending)) if !active.eq_ignore_ascii_case(&pending) => {
+            (false, format!("{active}, restart to become {pending}"))
+        }
+        (Some(active), _) => {
+            let upper = active.to_ascii_uppercase();
+            if upper.starts_with("DESKTOP-") || upper.starts_with("LAPTOP-") {
+                (false, format!("{active} (still the factory name)"))
+            } else {
+                (true, active)
+            }
+        }
+        (None, _) => (false, "could not be read".into()),
+    };
+    Check { what: "PC name", ok, found }
+}
+
+/// Looks at the PC and changes nothing.
+pub fn final_check() -> Vec<Check> {
+    const NAMES: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\ComputerName";
+    const LOCK: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\PersonalizationCSP";
+    let yes_no = |what, ok: bool, good: &str, bad: &str| Check {
+        what,
+        ok,
+        found: if ok { good } else { bad }.to_string(),
+    };
+    let installed = |what, step| yes_no(what, already_installed(step).is_some(), "installed", "not installed");
+
+    let shortcut = env::var_os("PUBLIC").is_some_and(|p| PathBuf::from(p).join("Desktop").join(SHORTCUT).is_file());
+    let lock = registry_text(LOCK, "LockScreenImagePath")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .filter(|n| n == WALLPAPER || n == WALLPAPER_CA);
+    let zone = output_of("tzutil.exe", &["/g"]).unwrap_or_default();
+
+    vec![
+        pc_name_check(
+            registry_text(&format!("{NAMES}\\ActiveComputerName"), "ComputerName"),
+            registry_text(&format!("{NAMES}\\ComputerName"), "ComputerName"),
+        ),
+        installed("Chrome", Step::Chrome),
+        installed("ClassroomSpy Pro", Step::ClassroomSpy),
+        installed("Syncro", Step::Syncro),
+        yes_no("CSS account", output_of("net.exe", &["user", "CSS"]).is_some(), "exists", "missing"),
+        yes_no("Salesforce shortcut", shortcut, "on the Public Desktop", "missing"),
+        Check { what: "Lock screen", ok: lock.is_some(), found: lock.unwrap_or_else(|| "not set".into()) },
+        Check { what: "Time zone", ok: zone.starts_with("Eastern Standard Time"), found: zone },
+    ]
+}
+
+/// The final check as text, headed by whether the PC is ready to hand over.
+pub fn final_report(checks: &[Check]) -> String {
+    let problems = checks.iter().filter(|c| !c.ok).count();
+    let head = if problems == 0 {
+        "FINAL CHECK: ready to hand over.".to_string()
+    } else {
+        format!("FINAL CHECK: {problems} item(s) need attention.")
+    };
+    let lines = checks
+        .iter()
+        .map(|c| format!("{} {}: {}", if c.ok { "[ OK ]" } else { "[ !! ]" }, c.what, c.found));
+    std::iter::once(head).chain(lines).collect::<Vec<_>>().join("\n")
 }
 
 // ---- Updates from GitHub releases ----------------------------------------
@@ -681,7 +834,7 @@ Write-Output 'The full installation will resume after you sign back in.'"#;
 
 /// `ticks` is the menu's tick-box mask, so the resumed install runs the same items.
 pub fn schedule_resume(ticks: u32, log: Log) -> bool {
-    let args = format!("--resume-full --ticks={ticks}");
+    let args = format!("--resume-full --ticks={ticks} --wallpaper={}", Wallpaper::current().label());
     let exe = match env::current_exe() {
         Ok(p) => p.to_string_lossy().into_owned(),
         Err(e) => {
@@ -761,6 +914,31 @@ mod tests {
         let out = capture_powershell(LOCATION_PS, &[]).unwrap();
         println!("{out} -> {:?}", pick_country(&out));
         assert!(out.contains('|'), "{out}");
+    }
+
+    #[test]
+    fn wallpaper_labels() {
+        for choice in [Wallpaper::Auto, Wallpaper::TrxNow, Wallpaper::Daa] {
+            assert_eq!(Wallpaper::from_label(choice.label()), choice);
+            assert_eq!(choice.next().next().next(), choice);
+        }
+        assert_eq!(Wallpaper::from_label("nonsense"), Wallpaper::Auto);
+    }
+
+    #[test]
+    fn final_check_pc_name() {
+        let check = |a: &str, p: &str| pc_name_check(Some(a.into()), Some(p.into())).ok;
+        assert!(check("TRX-01", "TRX-01"));
+        assert!(!check("TRX-01", "TRX-02"));
+        assert!(!check("DESKTOP-AB12", "DESKTOP-AB12"));
+        let output = "HKEY_LOCAL_MACHINE\\X\r\n    ComputerName    REG_SZ    TRX-01\r\n";
+        assert_eq!(reg_value(output, "ComputerName").as_deref(), Some("TRX-01"));
+    }
+
+    /// Read-only: prints the final check for the build PC.
+    #[test]
+    fn final_check_runs() {
+        println!("{}", final_report(&final_check()));
     }
 
     #[test]
