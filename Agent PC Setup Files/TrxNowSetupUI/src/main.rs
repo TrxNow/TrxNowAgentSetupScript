@@ -1,11 +1,12 @@
 //! =============================================================
 //!    TrxNow Agent PC Setup
 //! =============================================================
-//!    Version 2.4.0
+//!    Version 2.4.1
 //!    Last Updated: 12/8/2026
 //!    Developer: Gavin Norwood
 //!    Email: gavin.norwood@trx-now.com
 //! =============================================================
+//!    2.4.1  Confirms the lock screen shows the same image as the desktop.
 //!    2.4.0  The wallpaper can be chosen by hand. Final Check shows
 //!           whether the PC is ready to hand over. The app has an icon.
 //!    2.3.0  The wallpaper depends on location: TrxNow in the US,

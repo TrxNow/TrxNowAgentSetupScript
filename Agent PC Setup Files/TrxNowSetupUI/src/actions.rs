@@ -383,6 +383,14 @@ fn wallpaper(log: Log) -> Result<(), String> {
     log("Setting the wallpaper for other users at their next sign-in...");
     let others = wallpaper_for_other_users(&folder, &image, log);
     desktop.and(lock).and(others)?;
+    if !preview() {
+        // Read both settings back: the lock screen must show the same image as the desktop.
+        let check = lock_screen_now();
+        if !check.ok {
+            return Err(format!("The lock screen does not match the desktop: {}", check.found));
+        }
+        log(&format!("Confirmed lock screen: {}.", check.found));
+    }
     log("Wallpaper and lock screen configuration complete.");
     Ok(())
 }
@@ -544,7 +552,11 @@ fn output_of(program: &str, args: &[&str]) -> Option<String> {
 /// The text of a REG_SZ value, from what `reg query` prints.
 fn reg_value(output: &str, name: &str) -> Option<String> {
     output.lines().find_map(|line| {
-        let rest = line.trim().strip_prefix(name)?;
+        // Registry names ignore case.
+        let (start, rest) = line.trim().split_at_checked(name.len())?;
+        if !start.eq_ignore_ascii_case(name) {
+            return None;
+        }
         Some(rest.trim().strip_prefix("REG_SZ")?.trim().to_string())
     })
 }
@@ -571,10 +583,42 @@ fn pc_name_check(active: Option<String>, pending: Option<String>) -> Check {
     Check { what: "PC name", ok, found }
 }
 
+/// Ready only if the lock screen is one of our wallpapers, the same file as the desktop,
+/// and no Group Policy image overrides it.
+fn lock_screen_check(desktop: Option<String>, lock: Option<String>, policy: Option<String>) -> Check {
+    let file = |path: &str| path.rsplit('\\').next().unwrap_or(path).to_string();
+    let (ok, found) = match (policy.filter(|p| !p.is_empty()), lock) {
+        (Some(policy), _) => (false, format!("overridden by a Group Policy image, {policy}")),
+        (None, None) => (false, "not set".into()),
+        (None, Some(lock)) => {
+            let name = file(&lock);
+            let desktop = desktop.unwrap_or_default();
+            if !desktop.eq_ignore_ascii_case(&lock) {
+                let other = if desktop.is_empty() { "not set".into() } else { file(&desktop) };
+                (false, format!("{name}, but the desktop is {other}"))
+            } else if name != WALLPAPER && name != WALLPAPER_CA {
+                (false, format!("{name} is not a company wallpaper"))
+            } else if !Path::new(&lock).is_file() {
+                (false, format!("{name} is missing from the PC"))
+            } else {
+                (true, format!("{name}, same as the desktop"))
+            }
+        }
+    };
+    Check { what: "Lock screen", ok, found }
+}
+
+fn lock_screen_now() -> Check {
+    lock_screen_check(
+        registry_text(r"HKCU\Control Panel\Desktop", "Wallpaper"),
+        registry_text(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\PersonalizationCSP", "LockScreenImagePath"),
+        registry_text(r"HKLM\SOFTWARE\Policies\Microsoft\Windows\Personalization", "LockScreenImage"),
+    )
+}
+
 /// Looks at the PC and changes nothing.
 pub fn final_check() -> Vec<Check> {
     const NAMES: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\ComputerName";
-    const LOCK: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\PersonalizationCSP";
     let yes_no = |what, ok: bool, good: &str, bad: &str| Check {
         what,
         ok,
@@ -583,11 +627,6 @@ pub fn final_check() -> Vec<Check> {
     let installed = |what, step| yes_no(what, already_installed(step).is_some(), "installed", "not installed");
 
     let shortcut = env::var_os("PUBLIC").is_some_and(|p| PathBuf::from(p).join("Desktop").join(SHORTCUT).is_file());
-    let lock = registry_text(LOCK, "LockScreenImagePath")
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .filter(|n| n == WALLPAPER || n == WALLPAPER_CA);
     let zone = output_of("tzutil.exe", &["/g"]).unwrap_or_default();
 
     vec![
@@ -600,7 +639,7 @@ pub fn final_check() -> Vec<Check> {
         installed("Syncro", Step::Syncro),
         yes_no("CSS account", output_of("net.exe", &["user", "CSS"]).is_some(), "exists", "missing"),
         yes_no("Salesforce shortcut", shortcut, "on the Public Desktop", "missing"),
-        Check { what: "Lock screen", ok: lock.is_some(), found: lock.unwrap_or_else(|| "not set".into()) },
+        lock_screen_now(),
         Check { what: "Time zone", ok: zone.starts_with("Eastern Standard Time"), found: zone },
     ]
 }
@@ -933,6 +972,27 @@ mod tests {
         assert!(!check("DESKTOP-AB12", "DESKTOP-AB12"));
         let output = "HKEY_LOCAL_MACHINE\\X\r\n    ComputerName    REG_SZ    TRX-01\r\n";
         assert_eq!(reg_value(output, "ComputerName").as_deref(), Some("TRX-01"));
+    }
+
+    #[test]
+    fn lock_screen_matches_desktop() {
+        // The image has to exist, so use a real file with a company wallpaper's name.
+        let folder = env::temp_dir().join(format!("trxnow-test-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let ours = folder.join(WALLPAPER_CA);
+        fs::write(&ours, b"x").unwrap();
+        let ours = ours.to_string_lossy().into_owned();
+        let other = folder.join(WALLPAPER).to_string_lossy().into_owned();
+        let check = |desktop: &str, lock: &str, policy: Option<&str>| {
+            lock_screen_check(Some(desktop.into()), Some(lock.into()), policy.map(String::from)).ok
+        };
+        assert!(check(&ours, &ours, None));
+        assert!(check(&ours.to_uppercase(), &ours, None));
+        assert!(!check(&other, &ours, None));
+        assert!(!check(&ours, &ours, Some(r"C:\policy.jpg")));
+        assert!(!check(&other, &other, None), "missing file");
+        assert!(!lock_screen_check(Some(ours), None, None).ok);
+        fs::remove_dir_all(folder).unwrap();
     }
 
     /// Read-only: prints the final check for the build PC.
