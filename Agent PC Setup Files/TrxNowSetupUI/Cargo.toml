@@ -1,6 +1,6 @@
 [package]
 name = "trxnow-setup"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 authors = ["Gavin Norwood"]
 description = "TrxNow Agent PC Setup"

@@ -12,6 +12,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const PAYLOAD_FOLDER: &str = "Agent PC Setup Files";
 const WALLPAPER: &str = "TrxNow Background.jpg";
+/// The Canadian wallpaper is built into the program, so an updated program has it on any drive.
+const WALLPAPER_CA: &str = "DAA Background.png";
+const WALLPAPER_CA_IMAGE: &[u8] = include_bytes!("DAA Background.png");
 const SHORTCUT: &str = "Login - Salesforce.url";
 const RESUME_TASK: &str = "TrxNowSetupResume";
 const BOOKMARKS_PS: &str = include_str!("bookmarks.ps1");
@@ -247,15 +250,64 @@ fn salesforce(log: Log) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Country {
+    Us,
+    Ca,
+}
+
+/// Prints "<country of the internet address>|<Windows region number>"; either part may be empty.
+const LOCATION_PS: &str = r#"$ip = ''; $region = ''
+try { $t = (Invoke-WebRequest -Uri 'https://www.cloudflare.com/cdn-cgi/trace' -UseBasicParsing -TimeoutSec 10).Content; if ($t -match '(?m)^loc=([A-Z]{2})') { $ip = $Matches[1] } } catch {}
+try { $region = (Get-WinHomeLocation).GeoId } catch {}
+Write-Output "$ip|$region""#;
+
+/// The internet address decides. The Windows region is used only if that gives neither country.
+fn pick_country(answer: &str) -> Option<(Country, &'static str)> {
+    let (ip, region) = answer.trim().split_once('|')?;
+    const ADDRESS: &str = "internet address";
+    const REGION: &str = "Windows region setting";
+    match (ip, region) {
+        ("US", _) => Some((Country::Us, ADDRESS)),
+        ("CA", _) => Some((Country::Ca, ADDRESS)),
+        (_, "244") => Some((Country::Us, REGION)),
+        (_, "39") => Some((Country::Ca, REGION)),
+        _ => None,
+    }
+}
+
+fn locate(log: Log) -> Country {
+    log("Checking whether this PC is in the US or Canada...");
+    let found = capture_powershell(LOCATION_PS, &[]).ok().and_then(|out| pick_country(&out));
+    match found {
+        Some((country, source)) => {
+            let name = if country == Country::Ca { "Canada" } else { "United States" };
+            log(&format!("Location: {name} (from the {source})."));
+            country
+        }
+        None => {
+            log("WARNING: Could not tell whether this PC is in the US or Canada. Using the TrxNow wallpaper.");
+            Country::Us
+        }
+    }
+}
+
 fn wallpaper(log: Log) -> Result<(), String> {
     log("Setting wallpaper and lock screen...");
-    let source = payload(WALLPAPER)?;
+    let (name, source) = match locate(log) {
+        Country::Us => (WALLPAPER, Some(payload(WALLPAPER)?)),
+        Country::Ca => (WALLPAPER_CA, None),
+    };
+    log(&format!("Using {name}."));
     // Copy to the PC first so the lock screen still works after the USB is removed.
     let folder = PathBuf::from(env::var_os("ProgramData").ok_or("ProgramData is not set")?).join("TrxNow");
-    let local = folder.join(WALLPAPER);
+    let local = folder.join(name);
     if !preview() {
         fs::create_dir_all(&folder)
-            .and_then(|_| fs::copy(&source, &local))
+            .and_then(|_| match &source {
+                Some(file) => fs::copy(file, &local).map(drop),
+                None => fs::write(&local, WALLPAPER_CA_IMAGE),
+            })
             .map_err(|e| format!("Could not copy the background to the PC: {e}"))?;
     }
     let image = local.to_string_lossy().into_owned();
@@ -693,6 +745,25 @@ mod tests {
     }
 
     #[test]
+    fn country_choice() {
+        let country = |answer| pick_country(answer).map(|(country, _)| country);
+        assert_eq!(country("US|39"), Some(Country::Us));
+        assert_eq!(country("CA|244"), Some(Country::Ca));
+        assert_eq!(country("|39"), Some(Country::Ca));
+        assert_eq!(country("GB|244"), Some(Country::Us));
+        assert_eq!(country("|"), None);
+        assert_eq!(country("garbage"), None);
+    }
+
+    /// Read-only: prints where the build PC appears to be.
+    #[test]
+    fn location_lookup() {
+        let out = capture_powershell(LOCATION_PS, &[]).unwrap();
+        println!("{out} -> {:?}", pick_country(&out));
+        assert!(out.contains('|'), "{out}");
+    }
+
+    #[test]
     fn pc_names() {
         assert!(check_pc_name("TRX-AGENT-01").is_ok());
         for bad in ["", "ABCDEFGHIJKLMNOP", "my pc", "a'b", "-a", "a-", "12345"] {
@@ -703,7 +774,7 @@ mod tests {
     /// Parses (never runs) the embedded PowerShell.
     #[test]
     fn embedded_powershell_parses() {
-        for script in [BOOKMARKS_PS, WALLPAPER_PS, WALLPAPER_TASK_PS, RESUME_SCRIPT] {
+        for script in [BOOKMARKS_PS, WALLPAPER_PS, WALLPAPER_TASK_PS, RESUME_SCRIPT, LOCATION_PS] {
             let ok = Command::new("powershell.exe")
                 .args(["-NoProfile", "-Command", "$e=$null; $t=$null; $null=[System.Management.Automation.Language.Parser]::ParseInput($env:TRX_SCRIPT,[ref]$t,[ref]$e); exit $e.Count"])
                 .env("TRX_SCRIPT", script)

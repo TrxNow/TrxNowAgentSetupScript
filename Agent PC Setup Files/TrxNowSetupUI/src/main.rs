@@ -1,11 +1,13 @@
 //! =============================================================
 //!    TrxNow Agent PC Setup
 //! =============================================================
-//!    Version 2.2.0
-//!    Last Updated: 12/7/2026
+//!    Version 2.3.0
+//!    Last Updated: 12/8/2026
 //!    Developer: Gavin Norwood
 //!    Email: gavin.norwood@trx-now.com
 //! =============================================================
+//!    2.3.0  The wallpaper depends on location: TrxNow in the US,
+//!           DAA in Canada.
 //!    2.2.0  Every menu item has a tick box, in the order the full
 //!           install runs them, and the full install runs only the
 //!           ticked ones. Allied Dispatch and Windows App removed.
@@ -29,7 +31,7 @@ mod actions;
 mod ui;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const LAST_UPDATED: &str = "12/7/2026";
+pub const LAST_UPDATED: &str = "12/8/2026";
 pub const DEVELOPER: &str = "Gavin Norwood";
 pub const EMAIL: &str = "gavin.norwood@trx-now.com";
 
