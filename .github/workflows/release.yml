@@ -65,6 +65,7 @@ jobs:
           $found = ($LASTEXITCODE -eq 0)
           "found=$($found.ToString().ToLower())" >> $env:GITHUB_OUTPUT
           if ($found) { Write-Output "::notice::${{ steps.version.outputs.tag }} is already released. Bump the version in Cargo.toml to publish a new release." }
+          exit 0 # GitHub ends the step with the last command's exit code, and "release not found" is 1
 
       - uses: Swatinem/rust-cache@v2
         if: steps.exists.outputs.found == 'false'
