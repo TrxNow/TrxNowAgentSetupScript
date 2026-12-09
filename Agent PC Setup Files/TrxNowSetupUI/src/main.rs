@@ -1,11 +1,13 @@
 //! =============================================================
 //!    TrxNow Agent PC Setup
 //! =============================================================
-//!    Version 2.5.0
+//!    Version 2.6.0
 //!    Last Updated: 12/9/2026
 //!    Developer: Gavin Norwood
 //!    Email: gavin.norwood@trx-now.com
 //! =============================================================
+//!    2.6.0  New menu item 10 adds the USB unlock tray icon on PCs where
+//!           the USB block was run. Other PCs skip it. It is part of the full install.
 //!    2.5.0  New menu item 10 wipes the Canon UFRII printers, ports and
 //!           drivers and reinstalls the driver from the USB drive.
 //!    2.4.1  Confirms the lock screen shows the same image as the desktop.

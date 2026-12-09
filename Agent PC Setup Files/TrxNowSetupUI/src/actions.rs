@@ -20,6 +20,10 @@ const RESUME_TASK: &str = "TrxNowSetupResume";
 const BOOKMARKS_PS: &str = include_str!("bookmarks.ps1");
 const WALLPAPER_PS: &str = include_str!("set-wallpaper.ps1");
 const WALLPAPER_TASK_PS: &str = include_str!("wallpaper-task.ps1");
+const USB_WATCH_PS: &str = include_str!("usb-watch.ps1");
+const USB_UNLOCK_PS: &str = include_str!("usb-unlock.ps1");
+const USB_LOCK_PS: &str = include_str!("usb-lock.ps1");
+const USB_TRAY_TASK_PS: &str = include_str!("usb-tray-task.ps1");
 const CANON_PS: &str = include_str!("reset-canon-printers.ps1");
 /// The extracted Canon UFRII driver goes in this folder inside "Agent PC Setup Files" on the USB drive.
 const CANON_FOLDER: &str = "Canon UFRII Driver";
@@ -92,6 +96,8 @@ pub enum Step {
     Salesforce,
     Wallpaper,
     TimeZone,
+    /// Adds the unlock tray icon on PCs where the USB block script was run; skips other PCs.
+    UsbTray,
     /// Wipes the Canon UFRII printers and drivers and reinstalls them. Not part of the full install.
     CanonPrinter,
 }
@@ -107,6 +113,7 @@ impl Step {
             Step::Salesforce => "Salesforce shortcut".into(),
             Step::Wallpaper => "Wallpaper/lock".into(),
             Step::TimeZone => "Time zone (EST)".into(),
+            Step::UsbTray => "USB unlock tray icon".into(),
             Step::CanonPrinter => "Canon UFRII reset".into(),
         }
     }
@@ -422,6 +429,47 @@ fn wallpaper_for_other_users(folder: &Path, image: &str, log: Log) -> Result<(),
     )
 }
 
+/// Where the USB block script keeps its files.
+fn usb_block_dir() -> PathBuf {
+    PathBuf::from(env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into())).join("USBBlock")
+}
+
+/// Adds the unlock tray icon to a PC where the USB block script was run. The block itself is not changed.
+/// A PC that never had the block is skipped.
+fn usb_tray(log: Log) -> Result<Outcome, String> {
+    log("Checking for the USB block...");
+    let dir = usb_block_dir();
+    let blocked = dir.join("Lock-USB.ps1").is_file()
+        || run_hidden("schtasks.exe", &["/query", "/tn", "USBBlock-LockAtBoot"], &[], &|_| {}).is_ok();
+    if !blocked {
+        log("The USB block was never run on this PC. No tray icon needed.");
+        return Ok(Outcome::Skipped);
+    }
+    if preview() {
+        log("[preview] would add the USB unlock tray icon");
+        return Ok(Outcome::Done);
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+    // The tray icon is always refreshed. The unlock and re-lock scripts are only added if missing,
+    // so a PC that already has them keeps its own copies.
+    for (name, text, always) in [
+        ("Watch-USB.ps1", USB_WATCH_PS, true),
+        ("Unlock-USB.ps1", USB_UNLOCK_PS, false),
+        ("Lock-USB.ps1", USB_LOCK_PS, false),
+    ] {
+        let path = dir.join(name);
+        if always || !path.is_file() {
+            // Windows line endings, whatever the source file uses.
+            fs::write(&path, text.replace("\r\n", "\n").replace('\n', "\r\n"))
+                .map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
+            log(&format!("Wrote {name}"));
+        }
+    }
+    powershell(USB_TRAY_TASK_PS, &[("TRX_USB_DIR", &dir.to_string_lossy())], "add the USB unlock tray icon", log)?;
+    log("USB unlock tray icon added. Right-click it, then Unlock USB storage, to unlock with an admin password.");
+    Ok(Outcome::Done)
+}
+
 /// Removes every Canon UFRII printer, port and driver, then installs the driver from the USB drive
 /// and adds the printers back. The driver is checked first, so nothing is removed without it.
 fn canon_printers(log: Log) -> Result<(), String> {
@@ -499,6 +547,7 @@ pub fn run_step(step: Step, skip_installed: bool, log: Log) -> Outcome {
             log("Adding default Chrome bookmarks (merge if present)...");
             bookmarks_for_all_users(log).map(|_| Outcome::Skipped)
         }
+        (Step::UsbTray, _) => usb_tray(log),
         (_, Some(name)) => {
             log(&format!("{name} is already installed. Skipping."));
             Ok(Outcome::Skipped)
@@ -512,6 +561,7 @@ pub fn run_step(step: Step, skip_installed: bool, log: Log) -> Outcome {
             Step::Salesforce => salesforce(log),
             Step::Wallpaper => wallpaper(log),
             Step::TimeZone => time_zone(log),
+            Step::UsbTray => Ok(()), // handled above
             Step::CanonPrinter => canon_printers(log),
         }
         .map(|_| Outcome::Done),
