@@ -18,7 +18,7 @@ use crate::actions::{self, Outcome, Step, Wallpaper};
 const WIDTH: i32 = 1040;
 const HEIGHT: i32 = 640;
 const MENU_TOP: i32 = 236;
-const ROW: i32 = 30;
+const ROW: i32 = 27;
 const LIST_TOP: i32 = MENU_TOP + 34;
 const LIST_ROW: i32 = 18;
 
@@ -57,7 +57,7 @@ const ID_TOGGLE: usize = 140; // "Tick All" / "Untick All"
 const ID_WALLPAPER: usize = 141; // which wallpaper: Auto / TrxNow / DAA
 const ID_CHECK: usize = 142; // "Final Check"
 const ID_TICK: usize = 401; // tick box of menu item N has id ID_TICK + N - 1
-const READY: &str = "Ready. Choose an option (1-10).";
+const READY: &str = "Ready. Choose an option (1-11).";
 const EM_SETSEL: u32 = 0x00B1;
 const EM_REPLACESEL: u32 = 0x00C2;
 const EM_SETLIMITTEXT: u32 = 0x00C5;
@@ -73,7 +73,7 @@ enum Kind {
 }
 
 /// In the order the full installation runs them. Every item between Full and Exit has a tick box.
-const MENU: [(&str, Kind); 10] = [
+const MENU: [(&str, Kind); 11] = [
     ("1.  Full Installation (Ticked Items)", Kind::Full),
     ("2.  Rename PC Only", Kind::Rename),
     ("3.  Install Chrome Only", Kind::Run(Step::Chrome)),
@@ -83,11 +83,13 @@ const MENU: [(&str, Kind); 10] = [
     ("7.  Create Local Account (CSS)", Kind::Run(Step::LocalAccount)),
     ("8.  Set Wallpaper/Lock Screen", Kind::Run(Step::Wallpaper)),
     ("9.  Set Time Zone to EST Only", Kind::Run(Step::TimeZone)),
-    ("10. Exit", Kind::Exit),
+    ("10. Reset Canon UFRII Printers/Drivers", Kind::Run(Step::CanonPrinter)),
+    ("11. Exit", Kind::Exit),
 ];
 
 fn has_tick(kind: Kind) -> bool {
-    !matches!(kind, Kind::Full | Kind::Exit)
+    // The Canon reset wipes things, so it is never part of the full installation.
+    !matches!(kind, Kind::Full | Kind::Exit | Kind::Run(Step::CanonPrinter))
 }
 
 const LOGO: [(&str, &str); 6] = [
@@ -916,6 +918,16 @@ unsafe fn choose(hwnd: HWND, index: usize) {
             return;
         }
     };
+    if step == Step::CanonPrinter {
+        let question = "Reset the Canon UFRII printers?
+
+This removes every Canon printer, port and driver from this PC, then reinstalls the driver from the USB drive (Agent PC Setup Files\\Canon UFRII Driver) and adds the printers back with default settings.
+
+The driver files are checked first. Make sure nobody is printing.";
+        if ask(hwnd, question, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
+            return;
+        }
+    }
     start_steps(hwnd, vec![step], false);
 }
 

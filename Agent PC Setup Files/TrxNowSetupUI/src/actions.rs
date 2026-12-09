@@ -20,6 +20,9 @@ const RESUME_TASK: &str = "TrxNowSetupResume";
 const BOOKMARKS_PS: &str = include_str!("bookmarks.ps1");
 const WALLPAPER_PS: &str = include_str!("set-wallpaper.ps1");
 const WALLPAPER_TASK_PS: &str = include_str!("wallpaper-task.ps1");
+const CANON_PS: &str = include_str!("reset-canon-printers.ps1");
+/// The extracted Canon UFRII driver goes in this folder inside "Agent PC Setup Files" on the USB drive.
+const CANON_FOLDER: &str = "Canon UFRII Driver";
 
 /// `--preview`: log what would happen without changing anything on the PC.
 pub static PREVIEW: AtomicBool = AtomicBool::new(false);
@@ -89,6 +92,8 @@ pub enum Step {
     Salesforce,
     Wallpaper,
     TimeZone,
+    /// Wipes the Canon UFRII printers and drivers and reinstalls them. Not part of the full install.
+    CanonPrinter,
 }
 
 impl Step {
@@ -102,6 +107,7 @@ impl Step {
             Step::Salesforce => "Salesforce shortcut".into(),
             Step::Wallpaper => "Wallpaper/lock".into(),
             Step::TimeZone => "Time zone (EST)".into(),
+            Step::CanonPrinter => "Canon UFRII reset".into(),
         }
     }
 }
@@ -416,6 +422,25 @@ fn wallpaper_for_other_users(folder: &Path, image: &str, log: Log) -> Result<(),
     )
 }
 
+/// Removes every Canon UFRII printer, port and driver, then installs the driver from the USB drive
+/// and adds the printers back. The driver is checked first, so nothing is removed without it.
+fn canon_printers(log: Log) -> Result<(), String> {
+    log("Resetting Canon UFRII printers and drivers...");
+    let folder = payload_dir().join(CANON_FOLDER);
+    let data = env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let backup = PathBuf::from(data).join("TrxNow").join(format!("canon-printers-{stamp}.json"));
+    powershell(
+        CANON_PS,
+        &[
+            ("TRX_CANON_DRIVERS", &folder.to_string_lossy()),
+            ("TRX_CANON_BACKUP", &backup.to_string_lossy()),
+        ],
+        "reset the Canon UFRII printers",
+        log,
+    )
+}
+
 fn time_zone(log: Log) -> Result<(), String> {
     log("Setting time zone to Eastern Standard Time...");
     powershell(
@@ -487,6 +512,7 @@ pub fn run_step(step: Step, skip_installed: bool, log: Log) -> Outcome {
             Step::Salesforce => salesforce(log),
             Step::Wallpaper => wallpaper(log),
             Step::TimeZone => time_zone(log),
+            Step::CanonPrinter => canon_printers(log),
         }
         .map(|_| Outcome::Done),
     };
