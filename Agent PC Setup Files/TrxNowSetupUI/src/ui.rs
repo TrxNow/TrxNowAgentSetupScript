@@ -13,14 +13,16 @@ use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, SetProcessDpiAwarenessConte
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use crate::account;
 use crate::actions::{self, Outcome, Step, Wallpaper};
 
 const WIDTH: i32 = 1040;
 const HEIGHT: i32 = 640;
 const MENU_TOP: i32 = 236;
-const ROW: i32 = 25;
+const ROW: i32 = 23;
 const LIST_TOP: i32 = MENU_TOP + 34;
 const LIST_ROW: i32 = 18;
+const LIST_ROWS: i32 = 6; // checklist lines per column
 
 const BLACK: COLORREF = rgb(12, 12, 12);
 const PANEL: COLORREF = rgb(32, 32, 32);
@@ -51,13 +53,15 @@ const WM_APP_CHECKED: u32 = WM_APP + 9;
 
 const ID_FIRST: usize = 101; // menu item N has id ID_FIRST + N - 1
 const ID_EDIT: usize = 200;
+const ID_EDIT_AGAIN: usize = 201;
+const SS_NOPREFIX: u32 = 0x80; // show "&" in an account name as it is
 const ID_RETRY: usize = 130;
 const ID_UPDATE: usize = 131;
 const ID_TOGGLE: usize = 140; // "Tick All" / "Untick All"
 const ID_WALLPAPER: usize = 141; // which wallpaper: Auto / TrxNow / DAA
 const ID_CHECK: usize = 142; // "Final Check"
 const ID_TICK: usize = 401; // tick box of menu item N has id ID_TICK + N - 1
-const READY: &str = "Ready. Choose an option (1-12).";
+const READY: &str = "Ready. Choose an option (1-13).";
 const EM_SETSEL: u32 = 0x00B1;
 const EM_REPLACESEL: u32 = 0x00C2;
 const EM_SETLIMITTEXT: u32 = 0x00C5;
@@ -73,7 +77,7 @@ enum Kind {
 }
 
 /// In the order the full installation runs them. Every item between Full and Exit has a tick box.
-const MENU: [(&str, Kind); 12] = [
+const MENU: [(&str, Kind); 13] = [
     ("1.  Full Installation (Ticked Items)", Kind::Full),
     ("2.  Rename PC Only", Kind::Rename),
     ("3.  Install Chrome Only", Kind::Run(Step::Chrome)),
@@ -84,9 +88,12 @@ const MENU: [(&str, Kind); 12] = [
     ("8.  Set Wallpaper/Lock Screen", Kind::Run(Step::Wallpaper)),
     ("9.  Set Time Zone to EST Only", Kind::Run(Step::TimeZone)),
     ("10. USB Unlock Tray Icon (if USB Blocked)", Kind::Run(Step::UsbTray)),
-    ("11. Reset Canon UFRII Printers/Drivers", Kind::Run(Step::CanonPrinter)),
-    ("12. Exit", Kind::Exit),
+    ("11. Add Password to This Account (if None)", Kind::Run(Step::Password)),
+    ("12. Reset Canon UFRII Printers/Drivers", Kind::Run(Step::CanonPrinter)),
+    ("13. Exit", Kind::Exit),
 ];
+/// The password item starts unticked, so a full installation only asks for one when wanted.
+const DEFAULT_TICKS: u32 = !(1 << 10);
 
 fn has_tick(kind: Kind) -> bool {
     // The Canon reset wipes things, so it is never part of the full installation.
@@ -112,7 +119,7 @@ static MAIN: AtomicIsize = AtomicIsize::new(0); // the main window
 static OFFX: AtomicIsize = AtomicIsize::new(0); // where the (scaled) content starts inside the window
 static OFFY: AtomicIsize = AtomicIsize::new(0);
 static FRAME: AtomicIsize = AtomicIsize::new(0); // animation frame, counts up while busy
-static TICKS: AtomicU32 = AtomicU32::new(u32::MAX); // bit N set = menu item N is ticked for the full install
+static TICKS: AtomicU32 = AtomicU32::new(DEFAULT_TICKS); // bit N set = menu item N is ticked for the full install
 
 enum UpdateState {
     Checking,
@@ -445,7 +452,7 @@ unsafe fn create_controls(hwnd: HWND) {
     child(hwnd, "BUTTON", "Final Check", WS_TABSTOP | BS_OWNERDRAW as u32, 190, MENU_TOP + 4, 122, 24, ID_CHECK);
     child(hwnd, "BUTTON", toggle_label(), WS_TABSTOP | BS_OWNERDRAW as u32, 318, MENU_TOP + 4, 102, 24, ID_TOGGLE);
     let status = child(hwnd, "STATIC", READY, 0, 440, MENU_TOP + 8, 580, 20, 0);
-    let retry_top = LIST_TOP + 5 * LIST_ROW + 4;
+    let retry_top = LIST_TOP + LIST_ROWS * LIST_ROW + 4;
     let retry = child(hwnd, "BUTTON", "Retry Failed Steps", WS_TABSTOP | BS_OWNERDRAW as u32, 440, retry_top, 220, 26, ID_RETRY);
     EnableWindow(retry, 0);
     child(hwnd, "BUTTON", &update_view().0, WS_TABSTOP | BS_OWNERDRAW as u32, 670, retry_top, 350, 26, ID_UPDATE);
@@ -457,15 +464,15 @@ unsafe fn create_controls(hwnd: HWND) {
     LOG_BOX.store(log as isize, Ordering::Relaxed);
 }
 
-/// Two columns of five lines above the log.
+/// Two columns of LIST_ROWS lines above the log.
 unsafe fn paint_checklist(dc: HDC) {
     CHECKLIST.with_borrow(|list| {
         if list.is_empty() {
             text(dc, px(440), px(LIST_TOP), GREY, "Step results will be listed here.");
         }
         for (i, (step, state)) in list.iter().enumerate() {
-            let x = px(440 + (i as i32 / 5) * 295);
-            let y = px(LIST_TOP + (i as i32 % 5) * LIST_ROW);
+            let x = px(440 + (i as i32 / LIST_ROWS) * 295);
+            let y = px(LIST_TOP + (i as i32 % LIST_ROWS) * LIST_ROW);
             let (mark, color) = match state {
                 State::Pending => ("[    ]", GREY),
                 State::Running => ("[ .. ]", YELLOW),
@@ -480,7 +487,7 @@ unsafe fn paint_checklist(dc: HDC) {
 }
 
 unsafe fn refresh_checklist(hwnd: HWND) {
-    let area = RECT { left: ox() + px(440), top: oy() + px(LIST_TOP), right: ox() + px(WIDTH), bottom: oy() + px(LIST_TOP + 5 * LIST_ROW) };
+    let area = RECT { left: ox() + px(440), top: oy() + px(LIST_TOP), right: ox() + px(WIDTH), bottom: oy() + px(LIST_TOP + LIST_ROWS * LIST_ROW) };
     InvalidateRect(hwnd, &area, 1);
 }
 
@@ -867,8 +874,21 @@ unsafe fn start_full(hwnd: HWND) {
 }
 
 unsafe fn start_rename(hwnd: HWND, name: String, full: bool) {
+    // A full installation adds the password before the restart, because it is kept only in memory.
+    let password = (full && kind_ticked(Kind::Run(Step::Password))).then(|| list_step(Step::Password, State::Running));
     list_step(Step::Rename, State::Running);
-    spawn(hwnd, move |log| (WM_APP_RENAMED, actions::rename_pc(&name, log) as usize, full as isize));
+    let target = hwnd as isize;
+    spawn(hwnd, move |log| {
+        if let Some(row) = password {
+            let state = match actions::run_step(Step::Password, true, log) {
+                Outcome::Done => State::Pass,
+                Outcome::Skipped => State::Skip,
+                Outcome::Failed => State::Fail,
+            };
+            unsafe { PostMessageW(target as HWND, WM_APP_STEP, row, state as isize) };
+        }
+        (WM_APP_RENAMED, actions::rename_pc(&name, log) as usize, full as isize)
+    });
 }
 
 /// Runs the ticked items. Their questions are asked before anything runs. Rename comes first.
@@ -891,6 +911,9 @@ unsafe fn begin_full(hwnd: HWND) {
     } else {
         None
     };
+    if kind_ticked(Kind::Run(Step::Password)) && !collect_password(hwnd) {
+        return;
+    }
     clear_list();
     match name {
         Some(name) => start_rename(hwnd, name, true),
@@ -929,7 +952,21 @@ The driver files are checked first. Make sure nobody is printing.";
             return;
         }
     }
+    if step == Step::Password && !collect_password(hwnd) {
+        return;
+    }
     start_steps(hwnd, vec![step], false);
+}
+
+/// Asks for the new password if the signed-in account has none; otherwise the step itself
+/// reports why nothing is needed. False if the technician cancelled.
+unsafe fn collect_password(hwnd: HWND) -> bool {
+    account::set_pending(None);
+    if let Ok((user, account::Status::NoPassword)) = account::status() {
+        let Some(password) = prompt_password(hwnd, &user) else { return false };
+        account::set_pending(Some(password));
+    }
+    true
 }
 
 unsafe fn after_rename(hwnd: HWND, renamed: bool, full: bool) {
@@ -1033,7 +1070,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     });
                 }
             } else if id == ID_RETRY && !BUSY.load(Ordering::Relaxed) {
-                start_steps(hwnd, failed_steps(), false);
+                let steps = failed_steps();
+                if !steps.contains(&Step::Password) || collect_password(hwnd) {
+                    start_steps(hwnd, steps, false);
+                }
             }
             0
         }
@@ -1233,4 +1273,59 @@ unsafe fn prompt_name(owner: HWND) -> Option<String> {
 
     close_dialog(owner, dialog);
     result
+}
+
+unsafe fn edit_text(edit: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let len = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+/// Asks for a new password twice. None if cancelled.
+unsafe fn prompt_password(owner: HWND, user: &str) -> Option<String> {
+    let dialog = open_dialog(owner, "Add a password", 420, 204);
+    let field = WS_BORDER | WS_TABSTOP | (ES_AUTOHSCROLL | ES_PASSWORD) as u32;
+    child(dialog, "STATIC", &format!("{user} has no password. New password:"), SS_NOPREFIX, 16, 14, 390, 20, 0);
+    let first = child(dialog, "EDIT", "", field, 16, 40, 388, 26, ID_EDIT);
+    child(dialog, "STATIC", "Type it again:", 0, 16, 80, 390, 20, 0);
+    let again = child(dialog, "EDIT", "", field, 16, 106, 388, 26, ID_EDIT_AGAIN);
+    for edit in [first, again] {
+        SendMessageW(edit, EM_SETLIMITTEXT, 127, 0); // the longest Windows accepts at sign-in
+    }
+    child(dialog, "BUTTON", "OK", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, 216, 156, 90, 30, IDOK as usize);
+    child(dialog, "BUTTON", "Cancel", WS_TABSTOP, 314, 156, 90, 30, IDCANCEL as usize);
+
+    EnableWindow(owner, 0);
+    ShowWindow(dialog, SW_SHOW);
+    SetFocus(first);
+
+    let result = loop {
+        if wait_for_button(dialog) != IDOK {
+            break None;
+        }
+        let password = edit_text(first);
+        match account::check_password(&password, &edit_text(again)) {
+            Ok(()) => break Some(password),
+            Err(why) => {
+                ask(dialog, why, MB_OK | MB_ICONWARNING);
+                SetFocus(if password.is_empty() { first } else { again });
+            }
+        }
+    };
+
+    close_dialog(owner, dialog);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_password_starts_unticked() {
+        for (i, (label, kind)) in MENU.iter().enumerate() {
+            assert_eq!(DEFAULT_TICKS >> i & 1 == 0, *kind == Kind::Run(Step::Password), "{label}");
+            assert!(label.starts_with(&format!("{}.", i + 1)), "{label}");
+        }
+    }
 }

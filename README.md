@@ -12,14 +12,18 @@ The full install runs the ticked items in this order:
 | --- | --- |
 | Rename PC | Renames the PC (Windows name rules are checked), forces a restart, and resumes the install after you sign back in |
 | Chrome + bookmarks | Installs Chrome and merges the default bookmarks for every user profile on the PC |
-| ClassroomSpy Pro | Installs ClassroomSpy Pro |
+| ClassroomSpy Pro | Installs ClassroomSpy Pro, then starts it and confirms it is running (the agent service, the Console, or both) |
 | CSS account | Creates the local `CSS` account if it does not exist yet |
-| Syncro | Installs the Syncro agent |
+| Syncro | Installs .NET Framework 4.8 first if the PC has nothing as new as 4.6.2, then installs the Syncro agent |
 | Salesforce shortcut | Puts the "Login - Salesforce" shortcut on the Public Desktop, so every user gets it |
 | Wallpaper/lock | Sets the desktop wallpaper and lock screen, and applies the wallpaper to other users at their next sign-in |
 | Time zone (EST) | Sets the time zone to Eastern Standard Time |
+| USB unlock tray icon | Adds the unlock tray icon on PCs where the USB block was run; skips other PCs |
+| Account password | Adds a password to the signed-in account if it has none. An existing password is never changed. Unticked by default |
 
 Software that is already installed is detected and skipped. Before anything runs, the app checks for problems (not running as administrator, missing installer files). Every step ends in a pass/fail checklist, and **Retry Failed** re-runs only the steps that failed.
+
+.NET Framework is downloaded from Microsoft when it is needed. For PCs without internet, put Microsoft's offline installer `ndp48-x86-x64-allos-enu.exe` in `Agent PC Setup Files`.
 
 **Final Check** looks at the PC without changing anything and reports whether it is ready to hand over: PC name, Chrome, ClassroomSpy Pro, Syncro, CSS account, Salesforce shortcut, lock screen and time zone.
 

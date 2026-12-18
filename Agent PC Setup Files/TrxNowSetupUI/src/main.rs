@@ -1,11 +1,15 @@
 //! =============================================================
 //!    TrxNow Agent PC Setup
 //! =============================================================
-//!    Version 2.6.0
-//!    Last Updated: 12/9/2026
+//!    Version 2.7.0
+//!    Last Updated: 12/18/2026
 //!    Developer: Gavin Norwood
 //!    Email: gavin.norwood@trx-now.com
 //! =============================================================
+//!    2.7.0  Syncro: installs the .NET Framework first if it is missing.
+//!           ClassroomSpy Pro: started and confirmed running after the install.
+//!           New menu item 11 adds a password to the signed-in account if it
+//!           has none. It starts unticked in the full install.
 //!    2.6.0  New menu item 10 adds the USB unlock tray icon on PCs where
 //!           the USB block was run. Other PCs skip it. It is part of the full install.
 //!    2.5.0  New menu item 10 wipes the Canon UFRII printers, ports and
@@ -34,11 +38,12 @@
 
 #![windows_subsystem = "windows"]
 
+mod account;
 mod actions;
 mod ui;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const LAST_UPDATED: &str = "12/9/2026";
+pub const LAST_UPDATED: &str = "12/18/2026";
 pub const DEVELOPER: &str = "Gavin Norwood";
 pub const EMAIL: &str = "gavin.norwood@trx-now.com";
 

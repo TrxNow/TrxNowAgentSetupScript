@@ -24,6 +24,10 @@ const USB_WATCH_PS: &str = include_str!("usb-watch.ps1");
 const USB_UNLOCK_PS: &str = include_str!("usb-unlock.ps1");
 const USB_LOCK_PS: &str = include_str!("usb-lock.ps1");
 const USB_TRAY_TASK_PS: &str = include_str!("usb-tray-task.ps1");
+const SYNCRO_DEPS_PS: &str = include_str!("syncro-deps.ps1");
+/// Optional offline .NET Framework 4.8 installer on the USB drive, for PCs without internet.
+const NET_OFFLINE: &str = "ndp48-x86-x64-allos-enu.exe";
+const CLASSROOM_PS: &str = include_str!("classroom-launch.ps1");
 const CANON_PS: &str = include_str!("reset-canon-printers.ps1");
 /// The extracted Canon UFRII driver goes in this folder inside "Agent PC Setup Files" on the USB drive.
 const CANON_FOLDER: &str = "Canon UFRII Driver";
@@ -98,6 +102,8 @@ pub enum Step {
     TimeZone,
     /// Adds the unlock tray icon on PCs where the USB block script was run; skips other PCs.
     UsbTray,
+    /// Adds a password to the signed-in account if it has none.
+    Password,
     /// Wipes the Canon UFRII printers and drivers and reinstalls them. Not part of the full install.
     CanonPrinter,
 }
@@ -114,6 +120,7 @@ impl Step {
             Step::Wallpaper => "Wallpaper/lock".into(),
             Step::TimeZone => "Time zone (EST)".into(),
             Step::UsbTray => "USB unlock tray icon".into(),
+            Step::Password => "Account password".into(),
             Step::CanonPrinter => "Canon UFRII reset".into(),
         }
     }
@@ -271,7 +278,26 @@ fn classroom_spy(log: Log) -> Result<(), String> {
     log("Installing ClassroomSpy Pro...");
     run_installer("classroomspypro 4.8.3.exe", log)?;
     log("ClassroomSpy Pro installation complete.");
-    Ok(())
+    launch_classroom_spy(log)
+}
+
+/// Starts the agent service and/or the Console, whichever is installed, and confirms it runs.
+fn launch_classroom_spy(log: Log) -> Result<(), String> {
+    log("Making sure ClassroomSpy Pro is running...");
+    powershell(CLASSROOM_PS, &[("TRX_CHECK", "0")], "launch ClassroomSpy Pro", log)
+}
+
+/// Read-only, for the final check.
+fn classroom_spy_check() -> Check {
+    let what = "ClassroomSpy Pro";
+    if already_installed(Step::ClassroomSpy).is_none() {
+        return Check { what, ok: false, found: "not installed".into() };
+    }
+    let answer = capture_powershell(CLASSROOM_PS, &[("TRX_CHECK", "1")]).unwrap_or_default();
+    match answer.lines().last().and_then(|line| line.trim().split_once('|')) {
+        Some((state, found)) => Check { what, ok: state == "ok", found: found.into() },
+        None => Check { what, ok: false, found: "installed, but could not check that it runs".into() },
+    }
 }
 
 fn local_account(log: Log) -> Result<(), String> {
@@ -291,6 +317,14 @@ fn local_account(log: Log) -> Result<(), String> {
 }
 
 fn syncro(log: Log) -> Result<(), String> {
+    log("Checking what Syncro needs (.NET Framework 4.6.2 or newer)...");
+    let offline = payload_dir().join(NET_OFFLINE);
+    powershell(
+        SYNCRO_DEPS_PS,
+        &[("TRX_NET_OFFLINE", &offline.to_string_lossy())],
+        "install the .NET Framework for Syncro",
+        log,
+    )?;
     log("INSTALLING SYNCRO...");
     run_installer(".SyncroSetup.exe", log)?;
     log("Syncro installation complete.");
@@ -530,7 +564,16 @@ fn already_installed(step: Step) -> Option<&'static str> {
             }),
             "Chrome",
         ),
-        Step::ClassroomSpy => (uninstall("Classroom Spy Pro"), "ClassroomSpy Pro"),
+        Step::ClassroomSpy => (
+            // A stealth install of the agent has no uninstall entry, only its folder.
+            uninstall("Classroom Spy Pro")
+                || env::var_os("windir").is_some_and(|dir| {
+                    ["SysWOW64", "System32"]
+                        .iter()
+                        .any(|sub| Path::new(&dir).join(sub).join(r"nlcspro\bin\csp_agtconfig.exe").is_file())
+                }),
+            "ClassroomSpy Pro",
+        ),
         Step::Syncro => (service("Syncro"), "Syncro"),
         _ => (false, ""),
     };
@@ -547,7 +590,12 @@ pub fn run_step(step: Step, skip_installed: bool, log: Log) -> Outcome {
             log("Adding default Chrome bookmarks (merge if present)...");
             bookmarks_for_all_users(log).map(|_| Outcome::Skipped)
         }
+        (Step::ClassroomSpy, Some(name)) => {
+            log(&format!("{name} is already installed. Skipping the installer."));
+            launch_classroom_spy(log).map(|_| Outcome::Skipped)
+        }
         (Step::UsbTray, _) => usb_tray(log),
+        (Step::Password, _) => crate::account::run(log),
         (_, Some(name)) => {
             log(&format!("{name} is already installed. Skipping."));
             Ok(Outcome::Skipped)
@@ -561,7 +609,7 @@ pub fn run_step(step: Step, skip_installed: bool, log: Log) -> Outcome {
             Step::Salesforce => salesforce(log),
             Step::Wallpaper => wallpaper(log),
             Step::TimeZone => time_zone(log),
-            Step::UsbTray => Ok(()), // handled above
+            Step::UsbTray | Step::Password => Ok(()), // handled above
             Step::CanonPrinter => canon_printers(log),
         }
         .map(|_| Outcome::Done),
@@ -711,7 +759,7 @@ pub fn final_check() -> Vec<Check> {
             registry_text(&format!("{NAMES}\\ComputerName"), "ComputerName"),
         ),
         installed("Chrome", Step::Chrome),
-        installed("ClassroomSpy Pro", Step::ClassroomSpy),
+        classroom_spy_check(),
         installed("Syncro", Step::Syncro),
         yes_no("CSS account", output_of("net.exe", &["user", "CSS"]).is_some(), "exists", "missing"),
         yes_no("Salesforce shortcut", shortcut, "on the Public Desktop", "missing"),
@@ -1088,7 +1136,7 @@ mod tests {
     /// Parses (never runs) the embedded PowerShell.
     #[test]
     fn embedded_powershell_parses() {
-        for script in [BOOKMARKS_PS, WALLPAPER_PS, WALLPAPER_TASK_PS, RESUME_SCRIPT, LOCATION_PS] {
+        for script in [BOOKMARKS_PS, WALLPAPER_PS, WALLPAPER_TASK_PS, RESUME_SCRIPT, LOCATION_PS, SYNCRO_DEPS_PS, CLASSROOM_PS] {
             let ok = Command::new("powershell.exe")
                 .args(["-NoProfile", "-Command", "$e=$null; $t=$null; $null=[System.Management.Automation.Language.Parser]::ParseInput($env:TRX_SCRIPT,[ref]$t,[ref]$e); exit $e.Count"])
                 .env("TRX_SCRIPT", script)
